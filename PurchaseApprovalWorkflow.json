@@ -1,0 +1,464 @@
+{
+  "workflowDefinition": {
+    "id": "purchase_approval_workflow",
+    "name": "Purchase Requisition Approval Workflow",
+    "description": "Intelligent approval routing for purchase requisitions based on value and category",
+    "version": "1.0.0",
+    "startContext": {
+      "prNumber": "string",
+      "requester": "string",
+      "department": "string",
+      "totalValue": "number",
+      "currency": "string",
+      "category": "string",
+      "items": "array"
+    },
+    "steps": [
+      {
+        "id": "start",
+        "type": "start_event",
+        "name": "PR Created",
+        "nextStep": "fetch_pr_details"
+      },
+      {
+        "id": "fetch_pr_details",
+        "type": "service_task",
+        "name": "Fetch PR Details from S/4HANA",
+        "destination": "S4HANA_ODATA",
+        "path": "/PurchaseRequisitionSet('${context.prNumber}')",
+        "method": "GET",
+        "output": "prData",
+        "nextStep": "evaluate_approval_rules"
+      },
+      {
+        "id": "evaluate_approval_rules",
+        "type": "business_rule",
+        "name": "Determine Approval Path",
+        "ruleSet": "pr_approval_rules",
+        "input": {
+          "totalValue": "${context.totalValue}",
+          "category": "${context.category}",
+          "department": "${context.department}"
+        },
+        "output": "approvalDecision",
+        "nextStep": "check_auto_approve"
+      },
+      {
+        "id": "check_auto_approve",
+        "type": "exclusive_gateway",
+        "name": "Auto-Approve?",
+        "conditions": [
+          {
+            "expression": "${approvalDecision.autoApprove === true}",
+            "nextStep": "auto_approve_pr"
+          },
+          {
+            "expression": "${approvalDecision.approvalLevel === 1}",
+            "nextStep": "manager_approval"
+          },
+          {
+            "expression": "${approvalDecision.approvalLevel === 2}",
+            "nextStep": "manager_approval"
+          },
+          {
+            "expression": "${approvalDecision.approvalLevel === 3}",
+            "nextStep": "manager_approval"
+          }
+        ]
+      },
+      {
+        "id": "auto_approve_pr",
+        "type": "service_task",
+        "name": "Auto-Approve and Create PO",
+        "destination": "S4HANA_ODATA",
+        "path": "/PurchaseOrderSet",
+        "method": "POST",
+        "payload": {
+          "PurchaseRequisition": "${context.prNumber}",
+          "Vendor": "${prData.PreferredVendor}",
+          "CompanyCode": "TV01",
+          "PurchasingOrg": "PO01",
+          "Items": "${context.items}"
+        },
+        "output": "poData",
+        "nextStep": "send_confirmation"
+      },
+      {
+        "id": "manager_approval",
+        "type": "user_task",
+        "name": "Department Manager Approval",
+        "assignee": "${approvalDecision.managerEmail}",
+        "formDefinition": "manager_approval_form",
+        "dueDate": {
+          "expression": "now() + PT48H"
+        },
+        "escalation": {
+          "enabled": true,
+          "after": "PT48H",
+          "action": "escalate_to_next_level"
+        },
+        "outcomes": [
+          {
+            "id": "approve",
+            "label": "Approve",
+            "nextStep": "check_next_approval_level"
+          },
+          {
+            "id": "reject",
+            "label": "Reject",
+            "nextStep": "rejection_notification"
+          },
+          {
+            "id": "send_back",
+            "label": "Send Back for Revision",
+            "nextStep": "revision_notification"
+          }
+        ]
+      },
+      {
+        "id": "check_next_approval_level",
+        "type": "exclusive_gateway",
+        "name": "More Approvals Needed?",
+        "conditions": [
+          {
+            "expression": "${approvalDecision.approvalLevel === 1}",
+            "nextStep": "create_po"
+          },
+          {
+            "expression": "${approvalDecision.approvalLevel === 2}",
+            "nextStep": "procurement_head_approval"
+          },
+          {
+            "expression": "${approvalDecision.approvalLevel === 3}",
+            "nextStep": "procurement_head_approval"
+          }
+        ]
+      },
+      {
+        "id": "procurement_head_approval",
+        "type": "user_task",
+        "name": "Procurement Head Approval",
+        "assignee": "procurement.head@techvista.com",
+        "formDefinition": "procurement_approval_form",
+        "dueDate": {
+          "expression": "now() + PT48H"
+        },
+        "escalation": {
+          "enabled": true,
+          "after": "PT48H",
+          "action": "escalate_to_cfo"
+        },
+        "outcomes": [
+          {
+            "id": "approve",
+            "label": "Approve",
+            "nextStep": "check_cfo_approval"
+          },
+          {
+            "id": "reject",
+            "label": "Reject",
+            "nextStep": "rejection_notification"
+          }
+        ]
+      },
+      {
+        "id": "check_cfo_approval",
+        "type": "exclusive_gateway",
+        "name": "CFO Approval Required?",
+        "conditions": [
+          {
+            "expression": "${approvalDecision.approvalLevel === 3}",
+            "nextStep": "cfo_approval"
+          },
+          {
+            "expression": "${approvalDecision.approvalLevel < 3}",
+            "nextStep": "create_po"
+          }
+        ]
+      },
+      {
+        "id": "cfo_approval",
+        "type": "user_task",
+        "name": "CFO Approval",
+        "assignee": "cfo@techvista.com",
+        "formDefinition": "cfo_approval_form",
+        "dueDate": {
+          "expression": "now() + PT72H"
+        },
+        "escalation": {
+          "enabled": true,
+          "after": "PT72H",
+          "action": "notify_ceo"
+        },
+        "outcomes": [
+          {
+            "id": "approve",
+            "label": "Approve",
+            "nextStep": "create_po"
+          },
+          {
+            "id": "reject",
+            "label": "Reject",
+            "nextStep": "rejection_notification"
+          }
+        ]
+      },
+      {
+        "id": "create_po",
+        "type": "service_task",
+        "name": "Create Purchase Order in S/4HANA",
+        "destination": "S4HANA_ODATA",
+        "path": "/PurchaseOrderSet",
+        "method": "POST",
+        "payload": {
+          "PurchaseRequisition": "${context.prNumber}",
+          "Vendor": "${prData.PreferredVendor}",
+          "CompanyCode": "TV01",
+          "PurchasingOrg": "PO01",
+          "PaymentTerms": "${prData.PaymentTerms}",
+          "Items": "${context.items.map(item => ({ MaterialNumber: item.material, Quantity: item.quantity, Plant: item.plant }))}",
+          "ApprovalHistory": "${workflowHistory}"
+        },
+        "output": "poData",
+        "nextStep": "send_confirmation"
+      },
+      {
+        "id": "send_confirmation",
+        "type": "service_task",
+        "name": "Send Approval Confirmation",
+        "destination": "EMAIL_SERVICE",
+        "payload": {
+          "to": "${context.requester}",
+          "template": "pr_approved",
+          "data": {
+            "prNumber": "${context.prNumber}",
+            "poNumber": "${poData.PurchaseOrder}",
+            "totalValue": "${context.totalValue}",
+            "approvalPath": "${workflowHistory}"
+          }
+        },
+        "nextStep": "log_analytics"
+      },
+      {
+        "id": "rejection_notification",
+        "type": "service_task",
+        "name": "Send Rejection Notification",
+        "destination": "EMAIL_SERVICE",
+        "payload": {
+          "to": "${context.requester}",
+          "template": "pr_rejected",
+          "data": {
+            "prNumber": "${context.prNumber}",
+            "rejectionReason": "${taskOutcome.comments}",
+            "rejectedBy": "${taskOutcome.completedBy}"
+          }
+        },
+        "nextStep": "log_analytics"
+      },
+      {
+        "id": "revision_notification",
+        "type": "service_task",
+        "name": "Send Revision Request",
+        "destination": "EMAIL_SERVICE",
+        "payload": {
+          "to": "${context.requester}",
+          "template": "pr_revision_required",
+          "data": {
+            "prNumber": "${context.prNumber}",
+            "comments": "${taskOutcome.comments}"
+          }
+        },
+        "nextStep": "log_analytics"
+      },
+      {
+        "id": "log_analytics",
+        "type": "service_task",
+        "name": "Log to Analytics",
+        "destination": "SAC_API",
+        "path": "/analytics/log",
+        "method": "POST",
+        "payload": {
+          "workflowId": "${workflowInstanceId}",
+          "prNumber": "${context.prNumber}",
+          "department": "${context.department}",
+          "value": "${context.totalValue}",
+          "approvalLevels": "${approvalDecision.approvalLevel}",
+          "duration": "${workflowDuration}",
+          "outcome": "${workflowOutcome}",
+          "timestamp": "${now()}"
+        },
+        "nextStep": "end"
+      },
+      {
+        "id": "end",
+        "type": "end_event",
+        "name": "Workflow Completed"
+      }
+    ],
+    "businessRules": {
+      "id": "pr_approval_rules",
+      "name": "Purchase Requisition Approval Rules",
+      "rules": [
+        {
+          "id": "auto_approve_small",
+          "condition": "totalValue < 50000",
+          "output": {
+            "autoApprove": true,
+            "approvalLevel": 0,
+            "reason": "Below auto-approval threshold"
+          }
+        },
+        {
+          "id": "manager_only",
+          "condition": "totalValue >= 50000 && totalValue < 500000",
+          "output": {
+            "autoApprove": false,
+            "approvalLevel": 2,
+            "managerEmail": "${getManagerEmail(department)}",
+            "procurementHeadRequired": true,
+            "reason": "Requires department manager and procurement head approval"
+          }
+        },
+        {
+          "id": "cfo_required",
+          "condition": "totalValue >= 500000",
+          "output": {
+            "autoApprove": false,
+            "approvalLevel": 3,
+            "managerEmail": "${getManagerEmail(department)}",
+            "procurementHeadRequired": true,
+            "cfoRequired": true,
+            "reason": "High value requires CFO approval"
+          }
+        },
+        {
+          "id": "urgent_category",
+          "condition": "category === 'URGENT'",
+          "output": {
+            "priority": "HIGH",
+            "escalationTime": "PT24H"
+          }
+        }
+      ]
+    },
+    "forms": {
+      "manager_approval_form": {
+        "title": "Purchase Requisition Approval",
+        "fields": [
+          {
+            "id": "pr_summary",
+            "type": "display",
+            "label": "PR Details",
+            "value": "PR ${context.prNumber} - ${context.department}\nTotal Value: ${context.currency} ${context.totalValue}"
+          },
+          {
+            "id": "items_table",
+            "type": "table",
+            "label": "Items",
+            "columns": ["Material", "Description", "Quantity", "Price", "Total"],
+            "data": "${context.items}"
+          },
+          {
+            "id": "comments",
+            "type": "textarea",
+            "label": "Comments",
+            "required": false
+          },
+          {
+            "id": "decision",
+            "type": "radio",
+            "label": "Decision",
+            "options": ["Approve", "Reject", "Send Back"],
+            "required": true
+          }
+        ]
+      },
+      "procurement_approval_form": {
+        "title": "Procurement Head Approval",
+        "fields": [
+          {
+            "id": "pr_summary",
+            "type": "display",
+            "label": "PR Details",
+            "value": "PR ${context.prNumber}\nDepartment: ${context.department}\nTotal: ${context.currency} ${context.totalValue}"
+          },
+          {
+            "id": "vendor_info",
+            "type": "display",
+            "label": "Preferred Vendor",
+            "value": "${prData.PreferredVendor} - ${prData.VendorName}"
+          },
+          {
+            "id": "manager_comments",
+            "type": "display",
+            "label": "Manager Comments",
+            "value": "${previousTaskComments}"
+          },
+          {
+            "id": "procurement_comments",
+            "type": "textarea",
+            "label": "Procurement Comments",
+            "required": false
+          },
+          {
+            "id": "decision",
+            "type": "radio",
+            "label": "Decision",
+            "options": ["Approve", "Reject"],
+            "required": true
+          }
+        ]
+      },
+      "cfo_approval_form": {
+        "title": "CFO Approval Required",
+        "fields": [
+          {
+            "id": "pr_summary",
+            "type": "display",
+            "label": "High-Value PR",
+            "value": "PR ${context.prNumber}\nValue: ${context.currency} ${context.totalValue}"
+          },
+          {
+            "id": "approval_history",
+            "type": "display",
+            "label": "Approval History",
+            "value": "${workflowHistory}"
+          },
+          {
+            "id": "budget_impact",
+            "type": "display",
+            "label": "Budget Impact",
+            "value": "${getBudgetImpact(context.department, context.totalValue)}"
+          },
+          {
+            "id": "cfo_comments",
+            "type": "textarea",
+            "label": "CFO Comments",
+            "required": false
+          },
+          {
+            "id": "decision",
+            "type": "radio",
+            "label": "Decision",
+            "options": ["Approve", "Reject"],
+            "required": true
+          }
+        ]
+      }
+    },
+    "notifications": {
+      "pr_approved": {
+        "subject": "PR ${prNumber} Approved - PO ${poNumber} Created",
+        "body": "Your purchase requisition ${prNumber} has been approved. Purchase Order ${poNumber} has been created with a total value of ${currency} ${totalValue}."
+      },
+      "pr_rejected": {
+        "subject": "PR ${prNumber} Rejected",
+        "body": "Your purchase requisition ${prNumber} has been rejected. Reason: ${rejectionReason}. Rejected by: ${rejectedBy}."
+      },
+      "pr_revision_required": {
+        "subject": "PR ${prNumber} - Revision Required",
+        "body": "Your purchase requisition ${prNumber} requires revision. Comments: ${comments}. Please update the PR and resubmit."
+      }
+    }
+  }
+}
